@@ -1,0 +1,100 @@
+name: Compute smoke
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Verify Binance data and write Parquet
+        env:
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          shard = int(os.environ["SHARD"])
+          started = datetime.now(timezone.utc)
+          pip_start = time.perf_counter()
+          subprocess.run(
+              [sys.executable, "-m", "pip", "install", "pandas", "pyarrow", "numpy", "lightgbm"],
+              check=True,
+          )
+          pip_seconds = time.perf_counter() - pip_start
+          import pandas as pd
+
+          def download(url, output):
+              subprocess.run(
+                  ["curl", "--fail", "--silent", "--show-error", "--location",
+                   "--retry", "3", "--connect-timeout", "20", "--max-time", "180",
+                   "--output", str(output), url],
+                  check=True,
+              )
+
+          base = "https://data.binance.vision/data/futures/um"
+          archive = Path("BTCUSDT-1d-2024-01.zip")
+          checksum = archive.with_suffix(".zip.CHECKSUM")
+          url = f"{base}/monthly/klines/BTCUSDT/1d/{archive.name}"
+          download(url, archive)
+          download(url + ".CHECKSUM", checksum)
+          sha_ok = hashlib.sha256(archive.read_bytes()).hexdigest() == checksum.read_text().split()[0].lower()
+          if not sha_ok:
+              raise RuntimeError(f"SHA-256 mismatch for {archive.name}")
+
+          with ZipFile(archive) as source:
+              with source.open(archive.with_suffix(".csv").name) as csv:
+                  first_field = csv.readline().split(b",", 1)[0].strip(b' "')
+                  csv.seek(0)
+                  data = pd.read_csv(csv, header=None if first_field.isdigit() else 0)
+
+          output = Path("smoke-results")
+          output.mkdir()
+          data.to_parquet(output / f"smoke_{shard}.parquet", index=False)
+          result = {
+              "shard": shard,
+              "started_utc": started.isoformat(),
+              "pip_seconds": pip_seconds,
+              "sha_ok": sha_ok,
+              "rows": len(data),
+          }
+          if shard == 0:
+              trades = Path("BTCUSDT-aggTrades-2024-01-15.zip")
+              download_start = time.perf_counter()
+              download(f"{base}/daily/aggTrades/BTCUSDT/{trades.name}", trades)
+              elapsed = time.perf_counter() - download_start
+              size = trades.stat().st_size
+              result.update(
+                  binance_bytes=size,
+                  binance_seconds=elapsed,
+                  mbps=size / elapsed / 1_000_000,
+              )
+
+          result["finished_utc"] = datetime.now(timezone.utc).isoformat()
+          (output / f"result_{shard}.json").write_text(json.dumps(result, indent=2) + "\n")
+          PY
+      - uses: actions/upload-artifact@v6
+        with:
+          name: smoke-${{ matrix.shard }}
+          path: smoke-results/
+          if-no-files-found: error
+          retention-days: 7
